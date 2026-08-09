@@ -32,7 +32,6 @@
             ac.allow_shell_in_plan_mode AS allowShellInPlanMode,
             ac.state_store_type AS stateStoreType,
             model.config_name AS modelConfigName,
-            model.provider_name AS providerName,
             model.protocol AS protocol,
             model.base_url AS baseUrl,
             model.api_key AS apiKey,
