@@ -189,7 +189,6 @@ public interface RunOverviewMapper {
                 agent.description AS description,
                 model.id AS modelId,
                 model.config_name AS modelConfigName,
-                model.provider_name AS providerName,
                 model.model_name AS modelName,
                 COUNT(run.id) AS runCount30Days
             FROM ai_agent agent
@@ -218,7 +217,6 @@ public interface RunOverviewMapper {
                 agent.updated_at,
                 model.id,
                 model.config_name,
-                model.provider_name,
                 model.model_name
             ORDER BY runCount30Days DESC, agent.updated_at DESC, agent.id DESC
             LIMIT #{limit}
