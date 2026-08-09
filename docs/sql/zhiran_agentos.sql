@@ -120,7 +120,7 @@ CREATE TABLE `ai_agent_message`  (
   `parent_message_id` bigint NULL DEFAULT NULL COMMENT '父消息ID，例如工具结果关联工具调用消息',
   `role` varchar(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL COMMENT '协议角色：USER、ASSISTANT、SYSTEM、TOOL',
   `message_type` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL COMMENT '消息类型：USER_TEXT、ASSISTANT_THINKING、ASSISTANT_TEXT、TOOL_CALL、TOOL_RESULT、SKILL_CALL、SKILL_RESULT、SUBAGENT_CALL、SUBAGENT_RESULT、PLAN_SNAPSHOT、PLAN_OPERATION、SYSTEM_NOTICE、ERROR',
-  `message_status` varchar(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL DEFAULT 'COMPLETED' COMMENT '消息状态：STREAMING、COMPLETED、FAILED、CANCELLED',
+  `message_status` varchar(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL DEFAULT 'COMPLETE' COMMENT '消息状态：STREAMING、COMPLETE、PARTIAL',
   `sender_name` varchar(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NULL DEFAULT NULL COMMENT '发送者显示名称，例如用户、Agent、工具、Skill、子Agent名称',
   `content_format` varchar(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL DEFAULT 'TEXT' COMMENT '内容格式：TEXT、MARKDOWN、JSON、MULTIMODAL、CARD',
   `text_content` mediumtext CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NULL COMMENT '可搜索和直接展示的文本内容',
@@ -221,7 +221,6 @@ CREATE TABLE `ai_agent_model`  (
   `active_config_name` varchar(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci GENERATED ALWAYS AS ((case when (`deleted` = 0) then lower(trim(`config_name`)) else NULL end)) STORED COMMENT '未删除配置名称唯一键' NULL,
   PRIMARY KEY (`id`) USING BTREE,
   INDEX `idx_ai_agent_model_tenant_status`(`tenant_id` ASC, `status` ASC, `updated_at` ASC) USING BTREE,
-  INDEX `idx_ai_agent_model_tenant_provider`(`tenant_id` ASC, `provider_name` ASC) USING BTREE,
   INDEX `idx_ai_agent_model_tenant_protocol`(`tenant_id` ASC, `protocol` ASC) USING BTREE
 ) ENGINE = InnoDB AUTO_INCREMENT = 2083862247537852418 CHARACTER SET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT = '模型配置表：把凭证、模型名、生成参数组合成可被 Agent 选择的模型' ROW_FORMAT = DYNAMIC;
 
@@ -355,9 +354,12 @@ CREATE TABLE `ai_agent_run_event_log`  (
   `tenant_id` bigint NOT NULL COMMENT '租户ID，用于多租户数据隔离',
   `run_id` bigint NOT NULL COMMENT '运行ID，关联ai_agent_run.id',
   `session_id` bigint NOT NULL COMMENT '会话ID，冗余保存便于查询',
-  `event_type` varchar(1000) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL COMMENT 'AgentScope事件类型，例如TEXT_BLOCK_DELTA、TOOL_CALL_START、ERROR',
+  `seq` bigint NOT NULL COMMENT '运行内单调递增序号，CLIENT与INTERNAL共享序列',
+  `visibility` varchar(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL COMMENT '事件可见性：CLIENT、INTERNAL',
+  `event_type` varchar(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL COMMENT '平台标准事件类型',
+  `correlation_id` varchar(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NULL DEFAULT NULL COMMENT '关联AgentScope回复或工具调用的稳定标识',
   `sse_event` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NULL DEFAULT NULL COMMENT '输出给前端的SSE事件名，例如message、tool_call、error、done',
-  `delta_text` text CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NULL COMMENT '文本增量，仅文本流事件有值',
+  `delta` text CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NULL COMMENT '已合并的文本或思考增量',
   `payload_json` json NULL COMMENT '事件完整JSON，保存AgentScope原始事件或平台标准事件',
   `created_by` bigint NULL DEFAULT NULL COMMENT '创建人用户ID',
   `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
@@ -368,7 +370,9 @@ CREATE TABLE `ai_agent_run_event_log`  (
   `source_path` varchar(512) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NULL DEFAULT NULL COMMENT '事件来源路径，NULL表示父Agent，例如main/reviewer表示子Agent事件',
   `subagent_instance_id` bigint NULL DEFAULT NULL COMMENT '子Agent实例ID，父Agent事件为空',
   `subagent_task_id` bigint NULL DEFAULT NULL COMMENT '子Agent任务ID，父Agent事件为空',
-  PRIMARY KEY (`id`) USING BTREE
+  PRIMARY KEY (`id`) USING BTREE,
+  UNIQUE INDEX `uk_run_seq`(`run_id` ASC, `seq` ASC) USING BTREE,
+  INDEX `idx_run_visibility_seq`(`run_id` ASC, `visibility` ASC, `seq` ASC) USING BTREE
 ) ENGINE = InnoDB AUTO_INCREMENT = 2077625970011746798 CHARACTER SET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT = 'Agent运行事件表：保存流式token、工具调用、权限请求、错误等执行过程事件' ROW_FORMAT = DYNAMIC;
 
 -- ----------------------------
@@ -384,14 +388,24 @@ CREATE TABLE `ai_agent_run_log`  (
   `tenant_id` bigint NOT NULL COMMENT '租户ID，用于多租户数据隔离',
   `agent_id` bigint NOT NULL COMMENT 'Agent ID',
   `agent_config_id` bigint NOT NULL COMMENT '本次运行使用的Agent配置版本ID',
+  `user_id` bigint NOT NULL COMMENT '运行归属用户ID',
+  `request_id` varchar(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL COMMENT '客户端稳定幂等请求ID',
+  `retry_of_run_id` bigint NULL DEFAULT NULL COMMENT '显式重试关联的原运行ID',
+  `run_config_fingerprint` char(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL COMMENT '规范化非模型运行配置SHA-256',
+  `config_snapshot_json` json NOT NULL COMMENT '接收运行时冻结的非模型配置快照',
   `session_id` bigint NOT NULL COMMENT '会话ID，关联ai_agent_session.id',
   `input_message_id` bigint NULL DEFAULT NULL COMMENT '触发本次运行的用户消息ID',
   `output_message_id` bigint NULL DEFAULT NULL COMMENT '本次运行生成的Assistant消息ID',
-  `status` varchar(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL COMMENT '运行状态：RUNNING运行中，SUCCESS成功，FAILED失败，CANCELLED取消',
+  `status` varchar(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL COMMENT '运行状态：PENDING、RUNNING、WAITING、SUCCESS、FAILED、CANCELLED',
   `error_code` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NULL DEFAULT NULL COMMENT '错误码，便于后端分类处理',
   `error_message` text CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NULL COMMENT '错误信息，保存内部错误，不建议直接返回给前端',
-  `started_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '运行开始时间',
+  `accepted_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '运行请求原子接收时间',
+  `started_at` datetime NULL DEFAULT NULL COMMENT '执行器取得租约并开始运行的时间',
   `ended_at` datetime NULL DEFAULT NULL COMMENT '运行结束时间',
+  `cancellation_requested_at` datetime NULL DEFAULT NULL COMMENT '显式取消意图首次持久化时间',
+  `lease_owner` varchar(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NULL DEFAULT NULL COMMENT '当前执行实例ID',
+  `lease_expires_at` datetime NULL DEFAULT NULL COMMENT '执行租约到期时间，使用数据库时间',
+  `last_heartbeat_at` datetime NULL DEFAULT NULL COMMENT '最近一次租约心跳时间',
   `duration_ms` bigint NULL DEFAULT NULL COMMENT '运行耗时，单位毫秒',
   `created_by` bigint NULL DEFAULT NULL COMMENT '创建人用户ID',
   `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
@@ -400,9 +414,42 @@ CREATE TABLE `ai_agent_run_log`  (
   `deleted` int NULL DEFAULT 0 COMMENT '0未删, 1删除',
   `update_by` bigint NULL DEFAULT NULL COMMENT '创建人用户ID',
   PRIMARY KEY (`id`) USING BTREE,
+  UNIQUE INDEX `uk_run_request`(`tenant_id` ASC, `user_id` ASC, `session_id` ASC, `request_id` ASC) USING BTREE,
+  INDEX `idx_run_lease`(`status` ASC, `lease_expires_at` ASC) USING BTREE,
   INDEX `idx_agent_run_metrics`(`tenant_id` ASC, `started_at` ASC, `status` ASC, `deleted` ASC) USING BTREE,
   INDEX `idx_agent_run_agent_page`(`tenant_id` ASC, `agent_id` ASC, `started_at` ASC, `status` ASC, `deleted` ASC) USING BTREE
 ) ENGINE = InnoDB AUTO_INCREMENT = 2084076118048841731 CHARACTER SET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT = 'Agent运行表：一次用户请求对应一次AgentScope streamEvents执行' ROW_FORMAT = DYNAMIC;
+
+-- ----------------------------
+-- Table structure for ai_agent_run_tool_call
+-- ----------------------------
+DROP TABLE IF EXISTS `ai_agent_run_tool_call`;
+CREATE TABLE `ai_agent_run_tool_call`  (
+  `id` bigint NOT NULL AUTO_INCREMENT,
+  `tenant_id` bigint NOT NULL,
+  `run_id` bigint NOT NULL,
+  `tool_call_id` varchar(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL,
+  `tool_name` varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL,
+  `arguments_json` json NULL,
+  `status` varchar(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL COMMENT 'REQUESTED、WAITING_CONFIRMATION、APPROVED、REJECTED、EXECUTING、SUCCEEDED、FAILED',
+  `confirmation_required` tinyint NOT NULL DEFAULT 0,
+  `confirmation_deadline_at` datetime NULL DEFAULT NULL,
+  `decision` varchar(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NULL DEFAULT NULL COMMENT 'APPROVE或REJECT',
+  `decided_by` bigint NULL DEFAULT NULL,
+  `decided_at` datetime NULL DEFAULT NULL,
+  `started_at` datetime NULL DEFAULT NULL,
+  `ended_at` datetime NULL DEFAULT NULL,
+  `error_message` text CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NULL,
+  `created_by` bigint NULL DEFAULT NULL,
+  `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  `version` int NULL DEFAULT 0,
+  `deleted` int NULL DEFAULT 0,
+  `update_by` bigint NULL DEFAULT NULL,
+  PRIMARY KEY (`id`) USING BTREE,
+  UNIQUE INDEX `uk_run_tool_call`(`run_id` ASC, `tool_call_id` ASC) USING BTREE,
+  INDEX `idx_confirmation_deadline`(`status` ASC, `confirmation_deadline_at` ASC) USING BTREE
+) ENGINE = InnoDB CHARACTER SET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT = '运行工具调用生命周期与确认决定';
 
 -- ----------------------------
 -- Records of ai_agent_run_log
@@ -494,13 +541,15 @@ CREATE TABLE `ai_agent_session`  (
   `status` int NOT NULL DEFAULT 1 COMMENT '会话状态：1正常，0关闭',
   `last_message_at` datetime NULL DEFAULT NULL COMMENT '最后一条消息时间，用于会话列表排序',
   `state_store_key` varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NULL DEFAULT NULL COMMENT 'AgentState 外部存储 key，后续接 Redis/MySQL 状态存储',
+  `active_run_id` bigint NULL DEFAULT NULL COMMENT '当前唯一未结束运行ID，运行终态时清空',
   `created_by` bigint NULL DEFAULT NULL COMMENT '创建人用户ID',
   `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
   `updated_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
   `version` int NULL DEFAULT 0 COMMENT '乐观锁版本',
   `deleted` int NULL DEFAULT 0 COMMENT '0未删, 1删除',
   `update_by` bigint NULL DEFAULT NULL COMMENT '创建人用户ID',
-  PRIMARY KEY (`id`) USING BTREE
+  PRIMARY KEY (`id`) USING BTREE,
+  INDEX `idx_active_run`(`active_run_id` ASC) USING BTREE
 ) ENGINE = InnoDB CHARACTER SET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT = 'Agent会话表：保存用户和Agent之间的一段连续对话' ROW_FORMAT = DYNAMIC;
 
 -- ----------------------------
